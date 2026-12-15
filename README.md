@@ -11,46 +11,31 @@ exporta tudo para auditoria. Foi feita para aguentar carga alta **sem perder nem
 
 ```mermaid
 flowchart TB
-    C["Cliente / avaliador"] -->|"HTTP :80"| N
-
-    subgraph A["Máquina A · 192.168.0.143"]
-        N["Nginx<br/>least_conn + keepalive"]
-        A1["api-1 :3001"]
-        A2["api-2 :3002"]
+    subgraph CLIENT
+        C[Usuário/Cliente_HTTP]
     end
 
-    subgraph B["Máquina B · 192.168.0.135"]
-        B1["api-1 :3001"]
-        B2["api-2 :3002"]
-        R[("Redis 7<br/>scripts Lua + AOF")]
+    subgraph LOAD_BALANCER
+        N[Nginx]
     end
 
-    N --> A1 & A2 & B1 & B2
-    A1 & A2 & B1 & B2 -->|"EVALSHA (auto-pipelining)"| R
+    subgraph BACKEND
+        A1[API_1]
+        A2[API_2]
+        A3[API_3]
+        A4[API_4]
+    end
+
+    subgraph REDIS
+        R[Redis_Database]
+    end
+
+    C --> N
+    N --> A1 & A2 & A3 & A4
+    A1 & A2 & A3 & A4 --> R
 ```
 
-<details>
-<summary>Versão em texto</summary>
-
-```
-                     Cliente / avaliador
-                             │ HTTP :80
- ┌───────────────────────────▼──────── Máquina A (192.168.0.143) ─┐
- │  Nginx  (least_conn, keepalive com as APIs)                    │
- │     │                │                                         │
- │  api-1 :3001      api-2 :3002        (PM2, modo fork)          │
- └─────┼────────────────┼─────────────────────────────────────────┘
-       │                │          ┌──────────────────────────────┘
-       │                │          │  rede interna
- ┌─────┼────────────────┼──────────▼─── Máquina B (192.168.0.135) ─┐
- │     │                │       api-1 :3001     api-2 :3002        │
- │     └────────────────┴───────────┬──────────────┘               │
- │                          Redis 7 :6379                          │
- │                 (estado único + scripts Lua + AOF)              │
- └─────────────────────────────────────────────────────────────────┘
-```
-
-</details>
+O Nginx, a API_1 e a API_2 ficam na máquina A. A API_3, a API_4 e o Redis ficam na máquina B.
 
 | Componente | Papel |
 |---|---|
