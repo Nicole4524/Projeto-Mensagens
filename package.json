@@ -1,0 +1,22 @@
+{
+  "name": "api-protocolos",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test:cenarios": "node scripts/cenarios.js",
+    "test:carga": "node scripts/carga.js"
+  },
+  "dependencies": {
+    "fastify": "^5.12.8",
+    "ioredis": "^5.11.1"
+  },
+  "devDependencies": {
+    "undici": "^7.30.5"
+  }
+}

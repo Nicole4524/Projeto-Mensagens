@@ -1,0 +1,9 @@
+# Acrescentar ao /etc/redis/redis.conf da máquina B (10.0.0.12) e reiniciar o Redis.
+bind 127.0.0.1 10.0.0.12
+requirepass <SENHA>
+save ""
+appendonly yes
+appendfsync everysec
+auto-aof-rewrite-percentage 0
+maxmemory-policy noeviction
+tcp-backlog 65535
