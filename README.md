@@ -27,7 +27,7 @@ BASE=http://127.0.0.1:3001 node scripts/carga.js
 
 ## Produção
 
-Máquina A (10.0.0.11): Nginx + 2 APIs. Máquina B (10.0.0.12): Redis + 2 APIs.
+Máquina A (192.168.0.143): Nginx + 2 APIs. Máquina B (192.168.0.135): Redis + 2 APIs.
 
 1. **Máquina B**: instale o Redis 7, acrescente `infra/redis.conf.snippet` ao `redis.conf`
    (troque `<SENHA>`) e reinicie o Redis.
@@ -42,7 +42,7 @@ Máquina A (10.0.0.11): Nginx + 2 APIs. Máquina B (10.0.0.12): Redis + 2 APIs.
 
    ```bash
    cd /opt/api
-   REDIS_HOST=10.0.0.12 REDIS_PASSWORD=<SENHA> pm2 start ecosystem.config.cjs
+   REDIS_HOST=192.168.0.135 REDIS_PASSWORD=<SENHA> pm2 start ecosystem.config.cjs
    pm2 save && pm2 startup
    sudo cp infra/nginx.conf /etc/nginx/nginx.conf && sudo nginx -t && sudo systemctl reload nginx
    ```
@@ -63,7 +63,7 @@ e o `pm2 save` as guarda. Logs de erro ficam em `logs/api-N.err.log`.
 Em cada máquina com APIs (a limpeza do Redis só precisa rodar uma vez):
 
 ```bash
-REDIS_HOST=10.0.0.12 REDIS_PASSWORD=<SENHA> ./scripts/clean-start.sh
+REDIS_HOST=192.168.0.135 REDIS_PASSWORD=<SENHA> ./scripts/clean-start.sh
 ```
 
 O script faz `FLUSHALL`, `BGREWRITEAOF` (compacta o AOF) e `pm2 restart all`.

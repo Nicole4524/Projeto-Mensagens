@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Zera a base no Redis e reinicia as APIs do PM2.
-# Uso: REDIS_HOST=10.0.0.12 REDIS_PASSWORD=... ./scripts/clean-start.sh
+# Uso: REDIS_HOST=192.168.0.135 REDIS_PASSWORD=... ./scripts/clean-start.sh
 set -euo pipefail
 
 HOST="${REDIS_HOST:-127.0.0.1}"
