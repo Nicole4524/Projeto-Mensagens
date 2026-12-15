@@ -1,5 +1,5 @@
 import Fastify from 'fastify';
-import { redis } from './redis.js';
+import { redis, pool, conexao } from './redis.js';
 import { KEYS_MENSAGEM, KEYS_ENCERRAMENTO, AUDITORIA } from './keys.js';
 
 const PORT = Number(process.env.PORT ?? 3001);
@@ -37,9 +37,9 @@ app.post('/eventos', { schema: schemaEventos }, async (req, reply) => {
   try {
     const { tipo, trace_id, chave_contato, texto } = req.body;
     if (tipo === 'mensagem') {
-      await redis.mensagem(...KEYS_MENSAGEM, trace_id, chave_contato, texto);
+      await conexao().mensagem(...KEYS_MENSAGEM, trace_id, chave_contato, texto);
     } else {
-      await redis.encerramento(...KEYS_ENCERRAMENTO, trace_id, chave_contato);
+      await conexao().encerramento(...KEYS_ENCERRAMENTO, trace_id, chave_contato);
     }
   } finally {
     emVoo--;
@@ -86,14 +86,14 @@ app.setErrorHandler((err, req, reply) => {
   return reply.code(503).send();
 });
 
-await redis.ping();
+await Promise.all(pool.map((c) => c.ping()));
 await app.listen({ host: '0.0.0.0', port: PORT });
 process.send?.('ready');
 
 const encerrar = async () => {
   try {
     await app.close();
-    await redis.quit();
+    await Promise.all(pool.map((c) => c.quit()));
   } finally {
     process.exit(0);
   }
