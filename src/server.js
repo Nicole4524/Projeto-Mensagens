@@ -87,7 +87,8 @@ app.setErrorHandler((err, req, reply) => {
 });
 
 await Promise.all(pool.map((c) => c.ping()));
-await app.listen({ host: '0.0.0.0', port: PORT });
+// backlog: fila de conexões novas. O padrão (511) estourava quando a carga começa direto no máximo.
+await app.listen({ host: '0.0.0.0', port: PORT, backlog: 65535 });
 process.send?.('ready');
 
 const encerrar = async () => {
