@@ -12,7 +12,8 @@ const LOTE = process.env.LOTE === '1';
 const app = Fastify({
   logger: false,
   bodyLimit: 16384,
-  keepAliveTimeout: 75000,
+  // 65 min: maior que o keepalive_timeout do upstream no Nginx (1h), para a API nunca fechar antes dele.
+  keepAliveTimeout: 3900000,
   onProtoPoisoning: 'ignore',
   onConstructorPoisoning: 'ignore',
 });
