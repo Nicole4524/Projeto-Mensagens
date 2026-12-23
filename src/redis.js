@@ -19,7 +19,6 @@ const criarConexao = () => {
   c.on('error', (err) => console.error(`[redis] ${err.message}`));
   c.defineCommand('mensagem', { numberOfKeys: 9, lua: lua('mensagem') });
   c.defineCommand('encerramento', { numberOfKeys: 4, lua: lua('encerramento') });
-  c.defineCommand('lote', { numberOfKeys: 9, lua: lua('lote') });
   return c;
 };
 

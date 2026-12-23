@@ -1,13 +1,10 @@
 import Fastify from 'fastify';
 import { redis, pool, conexao } from './redis.js';
 import { KEYS_MENSAGEM, KEYS_ENCERRAMENTO, AUDITORIA } from './keys.js';
-import { gravarEmLote } from './lote.js';
 
 const PORT = Number(process.env.PORT ?? 3001);
 const MAX_EM_VOO = Number(process.env.MAX_EM_VOO ?? 5000);
 const PAGINA = 2000;
-// LOTE=1 liga a gravação em lote; sem ela, cada evento vai sozinho ao Redis.
-const LOTE = process.env.LOTE === '1';
 
 const app = Fastify({
   logger: false,
@@ -39,9 +36,7 @@ app.post('/eventos', { schema: schemaEventos }, async (req, reply) => {
   emVoo++;
   try {
     const { tipo, trace_id, chave_contato, texto } = req.body;
-    if (LOTE) {
-      await gravarEmLote(tipo, trace_id, chave_contato, texto);
-    } else if (tipo === 'mensagem') {
+    if (tipo === 'mensagem') {
       await conexao().mensagem(...KEYS_MENSAGEM, trace_id, chave_contato, texto);
     } else {
       await conexao().encerramento(...KEYS_ENCERRAMENTO, trace_id, chave_contato);
