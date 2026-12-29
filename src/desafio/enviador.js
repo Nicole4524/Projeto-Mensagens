@@ -6,46 +6,55 @@ import { criarRitmo } from './ritmo.js';
 import { criarEspera } from './espera.js';
 import { C } from './contadores.js';
 
+// Com estas respostas a API diz que não aceitou. Outros 5xx (502, 504, 520 a 526) vêm do caminho
+// até ela, e a mensagem ainda pode ser registrada depois.
+const RECUSADA = new Set([429, 500, 503]);
+
+// Só dá um envio lento como perdido depois de ver várias respostas lentas chegarem, e com o dobro da pior.
+const LENTAS_VISTAS = 20;
+
 const { config, contadores: buffer } = workerData;
 const contadores = new Int32Array(buffer);
 const transporte = criarTransporte(config);
-const ritmo = criarRitmo(transporte.vias);
-const espera = criarEspera(config.timeout);
-const livres = Array.from({ length: transporte.vias }, (_, i) => i);
-const vias = livres.map(() => ({ cancelar: null, inicio: 0, expirou: false }));
+const ritmo = criarRitmo(config.simultaneos);
+const espera = criarEspera();
+const vias = Array.from({ length: transporte.vias }, () => ({ cancelar: null, inicio: 0, lenta: false, expirou: false }));
+let livres = [];
 const fila = []; // [id, corpo]
-const latencias = [];
+const registro = []; // [enviada em, id, resultado, duração em ms, limite na hora]
 let proximo = 0;
+let rapidas = 0;
+let lentasRespondidas = 0;
 let falhas = []; // [id, tipo, enviada em]
 let cpu;
 
 const somar = (i) => Atomics.add(contadores, i, 1);
 const parado = () => Atomics.load(contadores, C.parar) === 1;
 
-function falhou(id, tipo, inicio) {
+function falhou(id, tipo, enviada) {
   if (falhas.length === 0) {
     setTimeout(() => { parentPort.postMessage({ t: 'falhas', itens: falhas }); falhas = []; }, 10);
   }
-  falhas.push([id, tipo, performance.timeOrigin + inicio]);
+  falhas.push([id, tipo, enviada]);
 }
 
 function anotar(id, via, status, retryAfter) {
   const agora = performance.now();
+  const ms = agora - via.inicio;
+  const enviada = performance.timeOrigin + via.inicio;
+  registro.push([enviada, id, status || (via.expirou ? 'expirou' : 'caiu'), Math.round(ms * 10) / 10, ritmo.limite]);
   if (status >= 200 && status < 300) {
-    const ms = agora - via.inicio;
-    latencias.push(ms);
-    espera.medir(ms);
-    ritmo.anotar('ok');
+    if (via.lenta) lentasRespondidas++;
+    else espera.medir(ms);
+    if (ms > contadores[C.maior_resposta]) contadores[C.maior_resposta] = Math.ceil(ms);
+    ritmo.anotar(false);
     return somar(C.confirmadas);
   }
-  // "firme" = a API respondeu que falhou. "muda" = não se sabe se ela recebeu.
-  falhou(id, status ? 'firme' : 'muda', via.inicio);
-  if (status === 0) {
-    ritmo.anotar('muda');
-    return somar(via.expirou ? C.sem_resposta : C.conexao_caiu);
-  }
+  // "firme" = a API respondeu que não aceitou. "muda" = não se sabe se ela recebeu.
+  falhou(id, RECUSADA.has(status) || (status >= 400 && status < 500) ? 'firme' : 'muda', enviada);
+  if (status === 0) return somar(via.expirou ? C.sem_resposta : C.conexao_caiu);
   if (status === 429) { ritmo.limitado(retryAfter, agora); return somar(C.http_429); }
-  if (status >= 500) { ritmo.anotar('5xx'); return somar(C.http_5xx); }
+  if (status >= 500) { ritmo.anotar(true); return somar(C.http_5xx); }
   // Token recusado ou bloqueio: insistir só pioraria.
   if (status === 401 || status === 403) Atomics.store(contadores, C.parar, 1);
   somar(C.outros_4xx);
@@ -53,16 +62,19 @@ function anotar(id, via, status, retryAfter) {
 
 function enviar() {
   if (parado() || ritmo.pausado(performance.now())) return;
-  while (proximo < fila.length && livres.length && transporte.vias - livres.length < ritmo.limite) {
-    const n = livres.pop();
+  while (proximo < fila.length && livres.length && rapidas < ritmo.limite) {
+    // Pega a via livre há mais tempo: espalha os envios por todas as conexões.
+    const n = livres.shift();
     const via = vias[n];
     const [id, corpo] = fila[proximo++];
     somar(C.iniciadas);
+    rapidas++;
     via.inicio = performance.now();
-    via.expirou = false;
+    via.lenta = via.expirou = false;
     via.cancelar = transporte.iniciar(n, corpo, (status, retryAfter) => {
       via.cancelar = null;
       livres.push(n);
+      if (!via.lenta) rapidas--;
       anotar(id, via, status, retryAfter);
       enviar();
     });
@@ -71,11 +83,16 @@ function enviar() {
 
 const vigiar = () => {
   const agora = performance.now();
-  const limite = espera.ms;
+  const lenta = espera.ms;
+  const maximo = lentasRespondidas >= LENTAS_VISTAS
+    ? Math.min(config.timeout, Math.max(5000, 2 * contadores[C.maior_resposta] + 1000)) : config.timeout;
   for (const via of vias) {
-    if (via.cancelar && !via.expirou && agora - via.inicio > limite) { via.expirou = true; via.cancelar(); }
+    if (!via.cancelar || via.expirou) continue;
+    const ms = agora - via.inicio;
+    if (!via.lenta && ms > lenta) { via.lenta = true; rapidas--; }
+    if (ms > maximo) { via.expirou = true; via.cancelar(); }
   }
-  espera.ajustar(ritmo.avaliar(agora));
+  ritmo.avaliar(agora);
   enviar();
 };
 
@@ -88,7 +105,8 @@ parentPort.on('message', async (m) => {
       const r = await Promise.all(Array.from({ length: config.conexoes }, (_, i) => transporte.aquecer(i)));
       ok = r.every((s) => s === 200);
     }
-    parentPort.postMessage({ t: 'quente', ok });
+    livres = Array.from({ length: transporte.capacidade() }, (_, i) => i);
+    parentPort.postMessage({ t: 'quente', ok, capacidade: livres.length });
   } else if (m.t === 'autorizar') transporte.autorizar(m.token);
   else if (m.t === 'enviar') {
     for (const item of m.itens) fila.push(item);
@@ -97,7 +115,8 @@ parentPort.on('message', async (m) => {
     enviar();
   } else if (m.t === 'resumir') {
     clearInterval(vigia);
-    parentPort.postMessage({ t: 'resumo', uso: performance.eventLoopUtilization(cpu).utilization, latencias, espera: espera.ms });
+    const abertas = vias.filter((v) => v.cancelar).length;
+    parentPort.postMessage({ t: 'resumo', uso: performance.eventLoopUtilization(cpu).utilization, registro, abertas });
   } else if (m.t === 'fechar') {
     clearInterval(vigia);
     Atomics.store(contadores, C.parar, 1);

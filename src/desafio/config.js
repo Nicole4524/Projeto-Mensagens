@@ -6,10 +6,10 @@ export const IDENTIDADE = { nome: 'Nicole', ip: '192.168.0.143' };
 const AJUDA = `Uso: npm run desafio -- [opções]
   --protocolo=h1|h2     HTTP/1.1 ou HTTP/2 (padrão h1)
   --conexoes=N          conexões abertas no total (padrão 128)
-  --simultaneos=N       envios ao mesmo tempo no total (no h1 = conexões)
+  --simultaneos=N       envios ao mesmo tempo no total (no h1 = conexões); os lentos não contam
   --processos=N         threads de envio (padrão 1)
-  --timeout=MS          espera máxima por uma resposta (padrão 5000); a espera real se ajusta ao tempo medido
-  --folga=MS            idade mínima para reenviar o que ficou sem resposta (padrão 5000)
+  --timeout=MS          espera máxima por uma resposta (padrão 90000)
+  --folga=MS            idade mínima para reenviar o que ficou sem resposta (padrão 60000)
   --url=URL             endereço da API de teste (padrão https://127.0.0.1:8443)
   --json                mostra só o resultado, em uma linha JSON
   --oficial             usa a API OFICIAL (sem isso, ela nunca é chamada)`;
@@ -26,7 +26,7 @@ export function lerConfig(args) {
     options: {
       protocolo: { type: 'string', default: 'h1' }, conexoes: { type: 'string', default: '128' },
       simultaneos: { type: 'string' }, processos: { type: 'string', default: '1' },
-      timeout: { type: 'string', default: '5000' }, folga: { type: 'string', default: '5000' }, url: { type: 'string' },
+      timeout: { type: 'string', default: '90000' }, folga: { type: 'string', default: '60000' }, url: { type: 'string' },
       json: { type: 'boolean', default: false }, oficial: { type: 'boolean', default: false }, ajuda: { type: 'boolean' },
     },
   });
@@ -44,7 +44,7 @@ export function lerConfig(args) {
   const simultaneos = v.protocolo === 'h1' ? conexoes : Math.max(conexoes, inteiro('simultaneos', v.simultaneos ?? '512', 5000));
   return {
     oficial: v.oficial, json: v.json, origem, protocolo: v.protocolo, processos, conexoes, simultaneos,
-    timeout: inteiro('timeout', v.timeout, 60000), folga: inteiro('folga', v.folga, 60000),
+    timeout: inteiro('timeout', v.timeout, 300000), folga: inteiro('folga', v.folga, 300000),
     // Só a API de teste usa certificado próprio; na oficial o certificado é sempre conferido.
     conferirCertificado: v.oficial,
   };

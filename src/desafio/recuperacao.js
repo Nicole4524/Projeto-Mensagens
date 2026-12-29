@@ -3,13 +3,14 @@ import { setTimeout as dormir } from 'node:timers/promises';
 import { C, terminadas } from './contadores.js';
 
 const ENTRE_CONSULTAS = 100;
-const SEM_AVANCO = 60000;
+const SEM_AVANCO = 150000;
+const FOLGA_MINIMA = 5000;
 const MAX_TENTATIVAS = 40;
 
 const agora = () => performance.timeOrigin + performance.now();
 
 // enviarIds(ids) põe na fila das threads; aoFalhar(f) registra quem recebe as falhas.
-export async function entregarTudo({ ids, contadores, controle, folga, enviarIds, aoFalhar }) {
+export async function entregarTudo({ ids, contadores, controle, folga, enviarIds, aoFalhar, consultas }) {
   const conhecidas = new Set(ids);
   const suspeitas = new Map(); // id -> { firme, enviada }
   const tentativas = new Map();
@@ -40,19 +41,23 @@ export async function entregarTudo({ ids, contadores, controle, folga, enviarIds
       faltam = ids.length - contadores[C.confirmadas];
       break;
     }
+    const duracao = agora() - consulta;
     if (pendentes.size < faltam) ultimoAvanco = consulta;
     faltam = pendentes.size;
-    if (faltam === 0) break;
+    if (faltam === 0) { consultas.push([consulta, 0, duracao, candidatas.length, 0]); break; }
     for (const id of pendentes) if (!conhecidas.has(id)) throw new Error('A API listou uma pendente que não foi entregue a nós');
     if (consulta - ultimoAvanco > SEM_AVANCO) break;
 
+    // Já vimos respostas lentas chegarem: a pior mais uma margem basta. Sem nenhuma, vale a folga inteira.
+    const pior = contadores[C.maior_resposta];
+    const minima = pior > 1000 ? Math.min(folga, Math.max(FOLGA_MINIMA, 1.25 * pior + 1000)) : folga;
     const reenviar = [];
     for (const [id, s] of candidatas) {
       // A situação mudou enquanto a consulta ia e voltava: fica para a próxima.
       if (suspeitas.get(id) !== s) continue;
       if (!pendentes.has(id)) { suspeitas.delete(id); continue; }
       // Sem resposta e ainda pendente: a API pode estar processando. Reenviar cedo criaria duplicada.
-      if (!s.firme && consulta - s.enviada < folga) continue;
+      if (!s.firme && consulta - s.enviada < minima) continue;
       const n = (tentativas.get(id) ?? 0) + 1;
       if (n > MAX_TENTATIVAS) continue;
       tentativas.set(id, n);
@@ -63,6 +68,7 @@ export async function entregarTudo({ ids, contadores, controle, folga, enviarIds
     if (tudoTerminou && candidatas.length === 0 && suspeitas.size === 0) {
       for (const id of pendentes) suspeitas.set(id, { firme: false, enviada: consulta });
     }
+    consultas.push([consulta, faltam, duracao, candidatas.length, reenviar.length]);
     if (reenviar.length) { pedidas += reenviar.length; enviarIds(reenviar); }
   }
   return { faltam, enviadas: contadores[C.iniciadas], aviso };

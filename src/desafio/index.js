@@ -6,6 +6,7 @@ import { C, TAMANHO, lerFalhas } from './contadores.js';
 import { criarControle } from './controle.js';
 import { criarProgresso } from './progresso.js';
 import { entregarTudo } from './recuperacao.js';
+import { gravar, resumir } from './registro.js';
 
 const dividir = (total, partes, i) => Math.floor(total / partes) + (i < total % partes ? 1 : 0);
 
@@ -33,7 +34,6 @@ function criarEnviadores(config, contadores) {
 }
 
 const ms = (n) => Math.round(n * 10) / 10;
-const percentil = (v, q) => (v.length ? ms(v[Math.min(v.length - 1, Math.floor(q * v.length))]) : null);
 
 async function executar(config, log) {
   const contadores = new Int32Array(new SharedArrayBuffer(TAMANHO * 4));
@@ -41,24 +41,29 @@ async function executar(config, log) {
   const enviadores = criarEnviadores(config, contadores.buffer);
   const progresso = criarProgresso(log);
   const conta = () => ({ confirmadas: contadores[C.confirmadas], ...lerFalhas(contadores) });
+  const consultas = [];
   let relogio;
+  let inicio = 0;
+  let resultado = null;
   try {
     log(`Aquecendo ${config.conexoes} conexões (${config.protocolo})...`);
     const [quentes] = await Promise.all([
       Promise.all(enviadores.map((e) => e.pedir({ t: 'aquecer' }, 'quente'))), controle.aquecer(),
     ]);
     if (!quentes.every((r) => r.ok)) throw new Error('Nem todas as conexões aqueceram. Nenhum desafio foi criado.');
+    log(`Até ${quentes.reduce((n, q) => n + q.capacidade, 0)} envios abertos ao mesmo tempo, contando os lentos.`);
 
     log('Criando o desafio...');
     const pedido = performance.now();
     const d = await controle.criarDesafio(IDENTIDADE);
     const criado = performance.now();
+    inicio = performance.timeOrigin + criado;
     for (const e of enviadores) e.w.postMessage({ t: 'autorizar', token: d.token });
     const corpos = new Map(d.mensagens.map((m) => [m.id, JSON.stringify({ id: m.id, texto: m.texto })]));
     relogio = setInterval(() => progresso.anotar({ estado: 'enviando', total: d.total, ...conta() }), 500);
 
     const entrega = await Promise.race([...enviadores.map((e) => e.falha), entregarTudo({
-      ids: [...corpos.keys()], contadores, controle, folga: config.folga,
+      ids: [...corpos.keys()], contadores, controle, folga: config.folga, consultas,
       enviarIds: (ids) => enviadores.forEach((e, i) => {
         const itens = [];
         for (let j = i; j < ids.length; j += enviadores.length) itens.push([ids[j], corpos.get(ids[j])]);
@@ -70,20 +75,28 @@ async function executar(config, log) {
     clearInterval(relogio);
     const resumos = await Promise.all(enviadores.map((e) => e.pedir({ t: 'resumir' }, 'resumo')));
     const status = await controle.status();
-    const lat = resumos.flatMap((r) => r.latencias).sort((a, b) => a - b);
-    const resultado = {
+    const resumo = resumir(resumos.flatMap((r) => r.registro));
+    resultado = {
       completo: entrega.faltam === 0, total: d.total, faltam: entrega.faltam,
       // Do pedido de criação até a consulta que não achou pendentes: um pouco maior que o tempo da API.
       tempo_local_ms: ms(fim - pedido), criacao_ms: ms(criado - pedido), tempo_api_ms: status.tempo_ms ?? status.tempoMs ?? null,
       enviadas: entrega.enviadas, ...conta(),
-      resposta_ms: { p50: percentil(lat, 0.5), p95: percentil(lat, 0.95), p99: percentil(lat, 0.99), max: percentil(lat, 1) },
-      espera_final_ms: resumos.map((r) => Math.round(r.espera)), uso_cpu_envio: resumos.map((r) => Math.round(r.uso * 100)),
+      ...resumo, ainda_abertas: resumos.reduce((n, r) => n + r.abertas, 0),
+      uso_cpu_envio: resumos.map((r) => Math.round(r.uso * 100)),
       interrompido: contadores[C.parar] === 1, aviso: entrega.aviso, status,
     };
     progresso.anotar({ estado: resultado.completo ? 'completo' : 'incompleto', total: d.total, ...conta(), tempo_ms: resultado.tempo_local_ms });
     return resultado;
   } finally {
     clearInterval(relogio);
+    if (inicio) {
+      // Grava mesmo se algo deu errado: é justamente quando o registro mais ajuda.
+      try {
+        const envios = (await Promise.all(enviadores.map((e) => e.pedir({ t: 'resumir' }, 'resumo')))).flatMap((r) => r.registro);
+        const { oficial, protocolo, conexoes, simultaneos, processos } = config;
+        log(`Registro da execução: ${gravar({ inicio, config: { oficial, protocolo, conexoes, simultaneos, processos }, envios, consultas, resultado })}`);
+      } catch (e) { log(`Não consegui gravar o registro: ${e.message}`); }
+    }
     for (const e of enviadores) e.w.postMessage({ t: 'fechar' });
     await Promise.all([progresso.fechar(), controle.fechar()]);
   }
@@ -100,7 +113,10 @@ Mensagens por segundo: ${Math.round((r.total - r.faltam) / (tempo / 1000))}
 Duplicadas: ${r.status.duplicadas ?? 'a API não informou'} | Inválidas: ${r.status.invalidas ?? 'a API não informou'}
 Falhas no caminho: ${r.sem_resposta} sem resposta, ${r.conexao_caiu} de conexão, ${r.http_429} de 429, ${r.http_5xx} de 5xx, ${r.outros_4xx} outros 4xx
 Reenvios: ${r.enviadas - r.total}
-Tempo de resposta (ms): metade até ${l.p50}, 95% até ${l.p95}, 99% até ${l.p99}, pior ${l.max} | criação ${r.criacao_ms} | espera final ${r.espera_final_ms}
+Respostas por código: ${JSON.stringify(r.codigos)}
+Tempo de resposta (ms): metade até ${l.p50}, 80% até ${l.p80}, 95% até ${l.p95}, pior ${l.max} | criação ${r.criacao_ms}
+Lentas (mais de 1 s): ${r.lentas.quantas}${r.lentas.quantas ? `, de ${r.lentas.menor} a ${r.lentas.maior} ms, metade até ${r.lentas.metade}` : ''} | ainda abertas no fim: ${r.ainda_abertas}
+Menor limite do freio, por thread: ${r.menor_limite}
 Status da API: ${JSON.stringify(r.status)}${r.aviso ? `\nAVISO: ${r.aviso}. Nada foi reenviado.` : ''}`);
 }
 

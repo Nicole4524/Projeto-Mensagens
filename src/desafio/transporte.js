@@ -6,11 +6,13 @@ import { Client } from 'undici';
 
 const ROTA = '/desafios/mensagens';
 const AQUECER = '/desafios/ranking';
+// Teto de envios abertos por conexão HTTP/2. Se o servidor anunciar menos, vale o dele.
+const POR_CONEXAO = 100;
 
-export function criarTransporte({ origem, protocolo, conexoes, simultaneos, conferirCertificado }) {
+export function criarTransporte({ origem, protocolo, conexoes, conferirCertificado }) {
   return protocolo === 'h1'
     ? http1(origem, conexoes, conferirCertificado)
-    : http2Transporte(origem, conexoes, simultaneos, conferirCertificado);
+    : http2Transporte(origem, conexoes, conferirCertificado);
 }
 
 function http1(origem, conexoes, rejectUnauthorized) {
@@ -36,6 +38,7 @@ function http1(origem, conexoes, rejectUnauthorized) {
 
   return {
     vias: conexoes,
+    capacidade: () => conexoes,
     aquecer: (via) => new Promise((ok) => pedir(via, { method: 'GET', path: AQUECER }, ok)),
     autorizar(token) { cabecalhos = { authorization: `Bearer ${token}`, 'content-type': 'application/json' }; },
     iniciar: (via, corpo, fim) => pedir(via, { method: 'POST', path: ROTA, headers: cabecalhos, body: corpo }, fim),
@@ -43,7 +46,7 @@ function http1(origem, conexoes, rejectUnauthorized) {
   };
 }
 
-function http2Transporte(origem, conexoes, simultaneos, rejectUnauthorized) {
+function http2Transporte(origem, conexoes, rejectUnauthorized) {
   const sessoes = new Array(conexoes).fill(null);
   let cabecalhos;
 
@@ -76,7 +79,9 @@ function http2Transporte(origem, conexoes, simultaneos, rejectUnauthorized) {
   };
 
   return {
-    vias: simultaneos,
+    vias: conexoes * POR_CONEXAO,
+    // As vias são numeradas em rodízio entre as conexões, então cortar as últimas corta igual em todas.
+    capacidade: () => conexoes * Math.min(POR_CONEXAO, ...sessoes.map((s) => s?.remoteSettings?.maxConcurrentStreams ?? POR_CONEXAO)),
     aquecer: (via) => new Promise((ok) => pedir(via, { ':method': 'GET', ':path': AQUECER }, null, ok)),
     autorizar(token) {
       cabecalhos = { ':method': 'POST', ':path': ROTA, authorization: `Bearer ${token}`, 'content-type': 'application/json' };

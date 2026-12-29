@@ -1,12 +1,11 @@
-// Controla quantos envios podem ficar abertos ao mesmo tempo.
+// Controla quantos envios rápidos podem ficar abertos ao mesmo tempo (os lentos não contam).
 // 429: corta pela metade na hora e não volta a subir.
-// 5xx e falta de resposta: a API oficial tem cerca de 15% de cada mesmo com pouco ritmo,
-// então só corta quando passam bastante disso, sinal de sobrecarga de verdade. Depois sobe devagar.
-const MINIMO = 2;
+// 5xx: a API oficial responde cerca de 15% mesmo com pouco ritmo, então só corta quando
+// passam bastante disso, sinal de sobrecarga de verdade. Depois sobe devagar.
+const MINIMO = 8;
 const JANELA = 250;
 const AMOSTRA = 40;
 const MAX_5XX = 0.3;
-const MAX_FALHAS = 0.5;
 
 export function criarRitmo(maximo) {
   let teto = maximo;
@@ -16,18 +15,13 @@ export function criarRitmo(maximo) {
   let inicio = 0;
   let total = 0;
   let erros = 0;
-  let mudas = 0;
 
-  const cortar = () => { limite = Math.max(MINIMO, Math.floor(limite / 2)); };
+  const cortar = () => { limite = Math.max(Math.min(MINIMO, maximo), Math.floor(limite / 2)); };
 
   return {
     get limite() { return limite; },
     pausado: (agora) => agora < pausaAte,
-    anotar(tipo) {
-      total++;
-      if (tipo === '5xx') erros++;
-      else if (tipo === 'muda') mudas++;
-    },
+    anotar(erro) { total++; if (erro) erros++; },
     limitado(retryAfter, agora) {
       const seg = Number(retryAfter);
       const espera = Number.isFinite(seg) ? seg * 1000 : Date.parse(retryAfter) - Date.now();
@@ -37,15 +31,12 @@ export function criarRitmo(maximo) {
       cortar();
       teto = limite;
     },
-    // Chamado sempre; devolve true quando a janela mostrou sobrecarga.
     avaliar(agora) {
-      if (total < AMOSTRA || agora - inicio < JANELA) return false;
-      const sobrecarga = erros / total > MAX_5XX || (erros + mudas) / total > MAX_FALHAS;
-      if (sobrecarga) cortar();
+      if (total < AMOSTRA || agora - inicio < JANELA) return;
+      if (erros / total > MAX_5XX) cortar();
       else if (limite < teto) limite = Math.min(teto, Math.ceil(limite * 1.25));
       inicio = agora;
-      total = erros = mudas = 0;
-      return sobrecarga;
+      total = erros = 0;
     },
   };
 }
