@@ -9,14 +9,13 @@
   },
   "scripts": {
     "start": "node src/server.js",
+    "desafio": "node src/desafio/index.js",
     "test:cenarios": "node scripts/cenarios.js",
     "test:carga": "node scripts/carga.js"
   },
   "dependencies": {
     "fastify": "^5.12.8",
-    "ioredis": "^5.11.1"
-  },
-  "devDependencies": {
+    "ioredis": "^5.11.1",
     "undici": "^7.30.5"
   }
 }
