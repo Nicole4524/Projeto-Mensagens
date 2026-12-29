@@ -55,7 +55,12 @@ export function criarControle({ origem, conferirCertificado }) {
 export function idsPendentes(r) {
   const lista = Array.isArray(r) ? r : ['pendentes', 'mensagens', 'ids'].map((k) => r?.[k]).find(Array.isArray);
   const ids = lista?.map((x) => (typeof x === 'object' ? x?.id : x));
-  if (!ids || ids.some((id) => id === undefined || id === null)) throw new Error('Formato de /desafios/pendentes desconhecido');
+  if (!ids || ids.some((id) => id === undefined || id === null)) {
+    // Mostra só os nomes e os tipos dos campos, nunca os valores.
+    const tipo = (v) => (Array.isArray(v) ? 'lista' : typeof v);
+    const campos = tipo(r) === 'object' && r ? Object.entries(r).slice(0, 10).map(([k, v]) => `${k}: ${tipo(v)}`) : [tipo(r)];
+    throw Object.assign(new Error(`Formato de /desafios/pendentes desconhecido (${campos.join(', ')})`), { formatoDesconhecido: true });
+  }
   return ids;
 }
 

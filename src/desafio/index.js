@@ -70,8 +70,17 @@ async function executar(config, log) {
     let semAvanco = 0;
     let faltam = [];
     let anterior = Infinity;
+    let aviso;
     for (;;) {
-      faltam = await controle.pendentes();
+      try {
+        faltam = await controle.pendentes();
+      } catch (e) {
+        if (!e.formatoDesconhecido) throw e;
+        // Sem saber o que falta, não reenvia nada: vale o que a API confirmou envio por envio.
+        aviso = e.message;
+        faltam = { length: corpos.size - contadores[0] };
+        break;
+      }
       if (faltam.length === 0 || contadores[5]) break;
       if (faltam.some((id) => !corpos.has(id))) throw new Error('A API listou uma pendente que não foi entregue a nós');
       semAvanco = faltam.length < anterior ? 0 : semAvanco + 1;
@@ -94,7 +103,7 @@ async function executar(config, log) {
       // Do pedido de criação até a última resposta: inclui a ida e a volta, então é um pouco maior que o da API.
       tempo_local_ms: ms((rodadas ? fim : primeiraVolta) - pedido), criacao_ms: ms(criado - pedido),
       enviadas, rodadas_de_reenvio: rodadas, ...conta(),
-      uso_cpu_envio: usos.map((u) => Math.round(u.uso * 100)), interrompido: contadores[5] === 1, status,
+      aviso, uso_cpu_envio: usos.map((u) => Math.round(u.uso * 100)), interrompido: contadores[5] === 1, status,
     };
     clearInterval(relogio);
     progresso.anotar({ estado: resultado.completo ? 'completo' : 'incompleto', total: d.total, ...conta(), tempo_ms: resultado.tempo_local_ms });
@@ -116,7 +125,7 @@ Mensagens por segundo: ${Math.round((r.total - r.faltam) / (tempo / 1000))}
 Duplicadas: ${r.status?.duplicadas ?? 'a API não informou'} | Inválidas: ${r.status?.invalidas ?? 'a API não informou'}
 Falhas no caminho: ${r.sem_resposta} sem resposta, ${r.http_429} de 429, ${r.http_5xx} de 5xx, ${r.outros_4xx} outros 4xx
 Reenvios: ${r.enviadas - r.total} em ${r.rodadas_de_reenvio} rodada(s)
-Status da API: ${JSON.stringify(r.status)}`);
+Status da API: ${JSON.stringify(r.status)}${r.aviso ? `\nAVISO: ${r.aviso}. Nada foi reenviado.` : ''}`);
 }
 
 try {
