@@ -2,14 +2,16 @@
 import { setTimeout as dormir } from 'node:timers/promises';
 import { C, terminadas } from './contadores.js';
 
-const ENTRE_CONSULTAS = 100;
+// Com a fila cheia não há pressa: o reenvio entra na frente assim que a consulta voltar.
+const COM_FILA = 1000;
+const SEM_FILA = 200;
 const SEM_AVANCO = 150000;
 const FOLGA_MINIMA = 5000;
 const MAX_TENTATIVAS = 40;
 
 const agora = () => performance.timeOrigin + performance.now();
 
-// enviarIds(ids) põe na fila das threads; aoFalhar(f) registra quem recebe as falhas.
+// enviarIds(ids, reenvio) põe na fila das threads; aoFalhar(f) registra quem recebe as falhas.
 export async function entregarTudo({ ids, contadores, controle, folga, enviarIds, aoFalhar, consultas }) {
   const conhecidas = new Set(ids);
   const suspeitas = new Map(); // id -> { firme, enviada }
@@ -23,7 +25,8 @@ export async function entregarTudo({ ids, contadores, controle, folga, enviarIds
   enviarIds(ids);
 
   while (!contadores[C.parar]) {
-    await dormir(suspeitas.size || contadores[C.iniciadas] >= pedidas ? ENTRE_CONSULTAS : 10);
+    const limiteDaPausa = agora() + COM_FILA;
+    do await dormir(SEM_FILA); while (contadores[C.iniciadas] < pedidas && agora() < limiteDaPausa && !contadores[C.parar]);
     if (!suspeitas.size && contadores[C.iniciadas] < pedidas) continue;
 
     const consulta = agora();
@@ -69,7 +72,7 @@ export async function entregarTudo({ ids, contadores, controle, folga, enviarIds
       for (const id of pendentes) suspeitas.set(id, { firme: false, enviada: consulta });
     }
     consultas.push([consulta, faltam, duracao, candidatas.length, reenviar.length]);
-    if (reenviar.length) { pedidas += reenviar.length; enviarIds(reenviar); }
+    if (reenviar.length) { pedidas += reenviar.length; enviarIds(reenviar, true); }
   }
   return { faltam, enviadas: contadores[C.iniciadas], aviso };
 }

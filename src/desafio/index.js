@@ -51,7 +51,7 @@ async function executar(config, log) {
       Promise.all(enviadores.map((e) => e.pedir({ t: 'aquecer' }, 'quente'))), controle.aquecer(),
     ]);
     if (!quentes.every((r) => r.ok)) throw new Error('Nem todas as conexões aqueceram. Nenhum desafio foi criado.');
-    log(`Até ${quentes.reduce((n, q) => n + q.capacidade, 0)} envios abertos ao mesmo tempo, contando os lentos.`);
+    log(`Até ${quentes.reduce((n, q) => n + q.capacidade, 0)} envios abertos ao mesmo tempo.`);
 
     log('Criando o desafio...');
     const pedido = performance.now();
@@ -64,10 +64,10 @@ async function executar(config, log) {
 
     const entrega = await Promise.race([...enviadores.map((e) => e.falha), entregarTudo({
       ids: [...corpos.keys()], contadores, controle, folga: config.folga, consultas,
-      enviarIds: (ids) => enviadores.forEach((e, i) => {
+      enviarIds: (ids, reenvio) => enviadores.forEach((e, i) => {
         const itens = [];
         for (let j = i; j < ids.length; j += enviadores.length) itens.push([ids[j], corpos.get(ids[j])]);
-        if (itens.length) e.w.postMessage({ t: 'enviar', itens });
+        if (itens.length) e.w.postMessage({ t: 'enviar', itens, reenvio });
       }),
       aoFalhar: (f) => enviadores.forEach((e) => e.w.on('message', (m) => { if (m.t === 'falhas') f(m.itens); })),
     })]);

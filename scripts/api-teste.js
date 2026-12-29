@@ -3,8 +3,12 @@
 // Falhas (desligadas por padrão, valores de 0 a 1): --erros5xx=0.02 --lentas=0.01 --lentas-ms=1500 --perdidas=0.005
 //   --limite=2000 (requisições por segundo; acima disso responde 429)
 //   --tardias=0.001 --tardias-ms=3000 (só registra e responde depois desse tempo; com --tardias-mudas, nunca responde)
-//   --gateway=0.02 (responde 502 na hora, mas registra depois de --tardias-ms)
-//   --perfil-oficial: imita o que a oficial mostrou: 15% de 5xx sem registrar e 15% de tardias
+//   --tardias-max=8000 (com ele, o atraso é sorteado entre --tardias-ms e --tardias-max)
+//   --gateway=0.02 (responde 504 na hora, mas registra depois do atraso)
+//   --abertos=256 (recusa com 502 o que passar desse total de envios abertos)
+//   --bloqueio=2000 (depois de tantos 502, recusa tudo com 503 por 10 s)
+//   --perfil-oficial: imita o que a oficial mostrou em 29/12/2026: 15% de 500, 35% de lentas de 2 a 8 s,
+//     256 abertos e bloqueio. Usa 1 processo, para o limite de abertos ser exato
 import cluster from 'node:cluster';
 import http2 from 'node:http2';
 import { execFileSync } from 'node:child_process';
@@ -19,10 +23,14 @@ const { values: op } = parseArgs({
   options: {
     porta: texto('8443'), host: texto('127.0.0.1'), processos: texto('4'), atraso: texto('27'), total: texto('10000'),
     erros5xx: texto('0'), lentas: texto('0'), 'lentas-ms': texto('1500'), perdidas: texto('0'), limite: texto('0'),
-    tardias: texto('0'), 'tardias-ms': texto('3000'), gateway: texto('0'), 'tardias-mudas': { type: 'boolean', default: false }, 'perfil-oficial': { type: 'boolean', default: false },
+    tardias: texto('0'), 'tardias-ms': texto('3000'), gateway: texto('0'), 'tardias-max': texto('0'), abertos: texto('0'), bloqueio: texto('0'), 'tardias-mudas': { type: 'boolean', default: false }, 'perfil-oficial': { type: 'boolean', default: false },
   },
 });
-if (op['perfil-oficial']) Object.assign(op, { erros5xx: '0.15', tardias: '0.15' });
+if (op['perfil-oficial']) {
+  const perfil = { erros5xx: '0.15', tardias: '0.35', 'tardias-ms': '2000', 'tardias-max': '8000', abertos: '256', bloqueio: '2000', processos: '1' };
+  // O que foi pedido na linha de comando vale mais que o perfil.
+  for (const [k, v] of Object.entries(perfil)) if (!process.argv.some((x) => x.startsWith(`--${k}=`))) op[k] = v;
+}
 const N = Object.fromEntries(Object.entries(op).filter(([k]) => k !== 'host').map(([k, v]) => [k, Number(v)]));
 
 if (cluster.isPrimary) principal();
@@ -91,7 +99,7 @@ function principal() {
       }
     } else if (m.t === 'pronto' && ++prontos === N.processos) {
       console.log(`API de teste em https://${op.host}:${op.porta} (${N.processos} processos, atraso ${N.atraso} ms)`);
-      const falhas = ['erros5xx', 'lentas', 'perdidas', 'limite', 'tardias', 'gateway'].filter((k) => N[k]).map((k) => `${k}=${N[k]}`);
+      const falhas = ['erros5xx', 'lentas', 'perdidas', 'limite', 'tardias', 'gateway', 'abertos', 'bloqueio'].filter((k) => N[k]).map((k) => `${k}=${N[k]}`);
       console.log(`Falhas simuladas: ${falhas.join(', ') || 'nenhuma'}`);
     }
   });
@@ -160,6 +168,26 @@ function atendente() {
     return ++naJanela > N.limite / N.processos;
   };
 
+  let abertos = 0;
+  let recusados = 0;
+  let bloqueadoAte = 0;
+  // Devolve o código da recusa, ou 0 se o envio pode entrar.
+  const recusar = (res) => {
+    if (!N.abertos) return 0;
+    if (performance.now() < bloqueadoAte) return 503;
+    if (abertos >= N.abertos) {
+      if (N.bloqueio && ++recusados >= N.bloqueio) { recusados = 0; bloqueadoAte = performance.now() + 10000; }
+      return 502;
+    }
+    abertos++;
+    let saiu = false;
+    const sair = () => { if (!saiu) { saiu = true; abertos--; } };
+    res.on('close', sair);
+    res.on('finish', sair);
+    return 0;
+  };
+  const atraso = () => N['tardias-ms'] + Math.max(0, N['tardias-max'] - N['tardias-ms']) * Math.random();
+
   const responder = (res, chegada, codigo, corpo, extra = 0, cab = {}) => {
     const falta = N.atraso + extra - (performance.now() - chegada);
     setTimeout(() => {
@@ -177,7 +205,9 @@ function atendente() {
   });
 
   const receberMensagem = async (req, res, chegada, token) => {
+    const recusa = recusar(res);
     const m = await lerCorpo(req);
+    if (recusa) return responder(res, chegada, recusa, { erro: 'recusado' });
     if (!desafio || token !== desafio.token) return responder(res, chegada, 401, { erro: 'token' });
     if (passouDoLimite()) return responder(res, chegada, 429, { erro: 'limite' }, 0, { 'retry-after': '1' });
 
@@ -193,22 +223,22 @@ function atendente() {
       && Number.isInteger(m.id) && desafio.textos[m.id] === m.texto;
     const gateway = Math.random() < N.gateway;
     if (gateway || Math.random() < N.tardias) {
-      if (gateway) responder(res, chegada, 502, { erro: 'gateway' });
+      if (gateway) responder(res, chegada, 504, { erro: 'gateway' });
       setTimeout(async () => {
         const r = await registrar(token, valida ? m.id : 0);
-        if (!gateway && !op['tardias-mudas']) responder(res, chegada, r === 'invalida' ? 400 : 200, { status: r });
-      }, N['tardias-ms']);
+        if (!gateway && !op['tardias-mudas']) responder(res, chegada, r === 'invalida' ? 400 : 201, { status: r });
+      }, atraso());
       return;
     }
     const r = await registrar(token, valida ? m.id : 0);
     if (da5xx || perde) return falhar(res, chegada, da5xx);
     const extra = Math.random() < N.lentas ? N['lentas-ms'] : 0;
-    responder(res, chegada, r === 'invalida' ? 400 : 200, { status: r }, extra);
+    responder(res, chegada, r === 'invalida' ? 400 : 201, { status: r }, extra);
   };
 
   // Resposta perdida: metade derruba a conexão, metade nunca responde.
   const falhar = (res, chegada, da5xx) => {
-    if (da5xx) return responder(res, chegada, 503, { erro: 'simulado' });
+    if (da5xx) return responder(res, chegada, op['perfil-oficial'] ? 500 : 503, { erro: 'simulado' });
     if (Math.random() < 0.5) (res.stream ?? res.socket).destroy();
   };
 

@@ -4,9 +4,10 @@ export const URL_OFICIAL = 'https://arquietura-aula.sonax.net.br';
 export const IDENTIDADE = { nome: 'Nicole', ip: '192.168.0.143' };
 
 const AJUDA = `Uso: npm run desafio -- [opções]
-  --protocolo=h1|h2     HTTP/1.1 ou HTTP/2 (padrão h1)
-  --conexoes=N          conexões abertas no total (padrão 128)
-  --simultaneos=N       envios ao mesmo tempo no total (no h1 = conexões); os lentos não contam
+  --protocolo=h1|h2     HTTP/1.1 ou HTTP/2 (padrão h2)
+  --conexoes=N          conexões abertas no total (padrão 8)
+  --simultaneos=N       envios abertos ao mesmo tempo, no total (padrão 240; no h1 = conexões).
+                        A API oficial recusa acima de cerca de 256
   --processos=N         threads de envio (padrão 1)
   --timeout=MS          espera máxima por uma resposta (padrão 90000)
   --folga=MS            idade mínima para reenviar o que ficou sem resposta (padrão 60000)
@@ -24,7 +25,7 @@ export function lerConfig(args) {
   const { values: v } = parseArgs({
     args,
     options: {
-      protocolo: { type: 'string', default: 'h1' }, conexoes: { type: 'string', default: '128' },
+      protocolo: { type: 'string', default: 'h2' }, conexoes: { type: 'string', default: '8' },
       simultaneos: { type: 'string' }, processos: { type: 'string', default: '1' },
       timeout: { type: 'string', default: '90000' }, folga: { type: 'string', default: '60000' }, url: { type: 'string' },
       json: { type: 'boolean', default: false }, oficial: { type: 'boolean', default: false }, ajuda: { type: 'boolean' },
@@ -41,7 +42,7 @@ export function lerConfig(args) {
   }
   const processos = inteiro('processos', v.processos, 16);
   const conexoes = Math.max(processos, inteiro('conexoes', v.conexoes, 2000));
-  const simultaneos = v.protocolo === 'h1' ? conexoes : Math.max(conexoes, inteiro('simultaneos', v.simultaneos ?? '512', 5000));
+  const simultaneos = v.protocolo === 'h1' ? conexoes : Math.max(conexoes, inteiro('simultaneos', v.simultaneos ?? '240', 5000));
   return {
     oficial: v.oficial, json: v.json, origem, protocolo: v.protocolo, processos, conexoes, simultaneos,
     timeout: inteiro('timeout', v.timeout, 300000), folga: inteiro('folga', v.folga, 300000),

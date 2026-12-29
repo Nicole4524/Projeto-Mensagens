@@ -3,27 +3,26 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { criarTransporte } from './transporte.js';
 import { criarRitmo } from './ritmo.js';
-import { criarEspera } from './espera.js';
 import { C } from './contadores.js';
 
-// Com estas respostas a API diz que não aceitou. Outros 5xx (502, 504, 520 a 526) vêm do caminho
-// até ela, e a mensagem ainda pode ser registrada depois.
-const RECUSADA = new Set([429, 500, 503]);
-
-// Só dá um envio lento como perdido depois de ver várias respostas lentas chegarem, e com o dobro da pior.
+// Com estas respostas a mensagem não foi aceita (na oficial, os 502 e 503 nem chegaram à contagem dela).
+// Nos outros 5xx (504, 520 a 526) ela ainda pode ser registrada depois.
+const RECUSADA = new Set([429, 500, 502, 503]);
+// Só dá um envio como perdido depois de ver várias respostas lentas chegarem, e com o dobro da pior.
+const LENTA = 1000;
 const LENTAS_VISTAS = 20;
 
 const { config, contadores: buffer } = workerData;
 const contadores = new Int32Array(buffer);
 const transporte = criarTransporte(config);
 const ritmo = criarRitmo(config.simultaneos);
-const espera = criarEspera();
-const vias = Array.from({ length: transporte.vias }, () => ({ cancelar: null, inicio: 0, lenta: false, expirou: false }));
+const vias = Array.from({ length: transporte.vias }, () => ({ cancelar: null, inicio: 0, expirou: false }));
 let livres = [];
 const fila = []; // [id, corpo]
+const reenvios = []; // [id, corpo]: passam na frente, para não sobrar uma sequência de reenvios no fim
 const registro = []; // [enviada em, id, resultado, duração em ms, limite na hora]
 let proximo = 0;
-let rapidas = 0;
+let abertas = 0;
 let lentasRespondidas = 0;
 let falhas = []; // [id, tipo, enviada em]
 let cpu;
@@ -44,37 +43,38 @@ function anotar(id, via, status, retryAfter) {
   const enviada = performance.timeOrigin + via.inicio;
   registro.push([enviada, id, status || (via.expirou ? 'expirou' : 'caiu'), Math.round(ms * 10) / 10, ritmo.limite]);
   if (status >= 200 && status < 300) {
-    if (via.lenta) lentasRespondidas++;
-    else espera.medir(ms);
+    if (ms > LENTA) lentasRespondidas++;
     if (ms > contadores[C.maior_resposta]) contadores[C.maior_resposta] = Math.ceil(ms);
-    ritmo.anotar(false);
+    ritmo.anotar(status, agora);
     return somar(C.confirmadas);
   }
   // "firme" = a API respondeu que não aceitou. "muda" = não se sabe se ela recebeu.
   falhou(id, RECUSADA.has(status) || (status >= 400 && status < 500) ? 'firme' : 'muda', enviada);
-  if (status === 0) return somar(via.expirou ? C.sem_resposta : C.conexao_caiu);
+  if (status === 0) { ritmo.semResposta(); return somar(via.expirou ? C.sem_resposta : C.conexao_caiu); }
   if (status === 429) { ritmo.limitado(retryAfter, agora); return somar(C.http_429); }
-  if (status >= 500) { ritmo.anotar(true); return somar(C.http_5xx); }
+  ritmo.anotar(status, agora);
+  if (status >= 500) return somar(C.http_5xx);
   // Token recusado ou bloqueio: insistir só pioraria.
   if (status === 401 || status === 403) Atomics.store(contadores, C.parar, 1);
   somar(C.outros_4xx);
 }
 
 function enviar() {
-  if (parado() || ritmo.pausado(performance.now())) return;
-  while (proximo < fila.length && livres.length && rapidas < ritmo.limite) {
+  if (parado()) return;
+  const agora = performance.now();
+  while ((reenvios.length || proximo < fila.length) && livres.length && ritmo.podeEnviar(abertas, agora)) {
     // Pega a via livre há mais tempo: espalha os envios por todas as conexões.
     const n = livres.shift();
     const via = vias[n];
-    const [id, corpo] = fila[proximo++];
+    const [id, corpo] = reenvios.length ? reenvios.shift() : fila[proximo++];
     somar(C.iniciadas);
-    rapidas++;
+    abertas++;
     via.inicio = performance.now();
-    via.lenta = via.expirou = false;
+    via.expirou = false;
     via.cancelar = transporte.iniciar(n, corpo, (status, retryAfter) => {
       via.cancelar = null;
       livres.push(n);
-      if (!via.lenta) rapidas--;
+      abertas--;
       anotar(id, via, status, retryAfter);
       enviar();
     });
@@ -83,14 +83,10 @@ function enviar() {
 
 const vigiar = () => {
   const agora = performance.now();
-  const lenta = espera.ms;
   const maximo = lentasRespondidas >= LENTAS_VISTAS
     ? Math.min(config.timeout, Math.max(5000, 2 * contadores[C.maior_resposta] + 1000)) : config.timeout;
   for (const via of vias) {
-    if (!via.cancelar || via.expirou) continue;
-    const ms = agora - via.inicio;
-    if (!via.lenta && ms > lenta) { via.lenta = true; rapidas--; }
-    if (ms > maximo) { via.expirou = true; via.cancelar(); }
+    if (via.cancelar && !via.expirou && agora - via.inicio > maximo) { via.expirou = true; via.cancelar(); }
   }
   ritmo.avaliar(agora);
   enviar();
@@ -106,16 +102,16 @@ parentPort.on('message', async (m) => {
       ok = r.every((s) => s === 200);
     }
     livres = Array.from({ length: transporte.capacidade() }, (_, i) => i);
-    parentPort.postMessage({ t: 'quente', ok, capacidade: livres.length });
+    parentPort.postMessage({ t: 'quente', ok, capacidade: Math.min(livres.length, config.simultaneos) });
   } else if (m.t === 'autorizar') transporte.autorizar(m.token);
   else if (m.t === 'enviar') {
-    for (const item of m.itens) fila.push(item);
+    const destino = m.reenvio ? reenvios : fila;
+    for (const item of m.itens) destino.push(item);
     cpu ??= performance.eventLoopUtilization();
     vigia ??= setInterval(vigiar, 20);
     enviar();
   } else if (m.t === 'resumir') {
     clearInterval(vigia);
-    const abertas = vias.filter((v) => v.cancelar).length;
     parentPort.postMessage({ t: 'resumo', uso: performance.eventLoopUtilization(cpu).utilization, registro, abertas });
   } else if (m.t === 'fechar') {
     clearInterval(vigia);
