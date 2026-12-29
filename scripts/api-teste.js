@@ -2,6 +2,8 @@
 // Uso: node scripts/api-teste.js [--porta=8443] [--host=127.0.0.1] [--processos=4] [--atraso=27]
 // Falhas (desligadas por padrão, valores de 0 a 1): --erros5xx=0.02 --lentas=0.01 --lentas-ms=1500 --perdidas=0.005
 //   --limite=2000 (requisições por segundo; acima disso responde 429)
+//   --tardias=0.001 --tardias-ms=3000 (não responde e só registra depois desse tempo)
+//   --perfil-oficial: imita o que a oficial mostrou: 15% de 5xx sem registrar e 15% registradas que nunca respondem
 import cluster from 'node:cluster';
 import http2 from 'node:http2';
 import { execFileSync } from 'node:child_process';
@@ -16,8 +18,10 @@ const { values: op } = parseArgs({
   options: {
     porta: texto('8443'), host: texto('127.0.0.1'), processos: texto('4'), atraso: texto('27'), total: texto('10000'),
     erros5xx: texto('0'), lentas: texto('0'), 'lentas-ms': texto('1500'), perdidas: texto('0'), limite: texto('0'),
+    tardias: texto('0'), 'tardias-ms': texto('3000'), 'perfil-oficial': { type: 'boolean', default: false },
   },
 });
+if (op['perfil-oficial']) Object.assign(op, { erros5xx: '0.15', perdidas: '0.15' });
 const N = Object.fromEntries(Object.entries(op).filter(([k]) => k !== 'host').map(([k, v]) => [k, Number(v)]));
 
 if (cluster.isPrimary) principal();
@@ -86,7 +90,7 @@ function principal() {
       }
     } else if (m.t === 'pronto' && ++prontos === N.processos) {
       console.log(`API de teste em https://${op.host}:${op.porta} (${N.processos} processos, atraso ${N.atraso} ms)`);
-      const falhas = ['erros5xx', 'lentas', 'perdidas', 'limite'].filter((k) => N[k]).map((k) => `${k}=${N[k]}`);
+      const falhas = ['erros5xx', 'lentas', 'perdidas', 'limite', 'tardias'].filter((k) => N[k]).map((k) => `${k}=${N[k]}`);
       console.log(`Falhas simuladas: ${falhas.join(', ') || 'nenhuma'}`);
     }
   });
@@ -177,14 +181,16 @@ function atendente() {
     if (passouDoLimite()) return responder(res, chegada, 429, { erro: 'limite' }, 0, { 'retry-after': '1' });
 
     const sorteio = Math.random();
-    const metade = Math.random() < 0.5;
     const da5xx = sorteio < N.erros5xx;
     const perde = !da5xx && sorteio < N.erros5xx + N.perdidas;
     // Metade das falhas acontece antes de registrar e metade depois: só /pendentes diz qual foi.
-    if ((da5xx || perde) && metade) return falhar(res, chegada, da5xx);
+    // No perfil da oficial, 5xx nunca registra e perdida sempre registra.
+    const antes = op['perfil-oficial'] ? da5xx : Math.random() < 0.5;
+    if ((da5xx || perde) && antes) return falhar(res, chegada, da5xx);
 
     const valida = m && Object.keys(m).length === 2 && typeof m.texto === 'string'
       && Number.isInteger(m.id) && desafio.textos[m.id] === m.texto;
+    if (Math.random() < N.tardias) return setTimeout(() => registrar(token, valida ? m.id : 0), N['tardias-ms']);
     const r = await registrar(token, valida ? m.id : 0);
     if (da5xx || perde) return falhar(res, chegada, da5xx);
     const extra = Math.random() < N.lentas ? N['lentas-ms'] : 0;
@@ -194,7 +200,7 @@ function atendente() {
   // Resposta perdida: metade derruba a conexão, metade nunca responde.
   const falhar = (res, chegada, da5xx) => {
     if (da5xx) return responder(res, chegada, 503, { erro: 'simulado' });
-    if (Math.random() < 0.5) (res.stream ?? res.socket).destroy();
+    if (!op['perfil-oficial'] && Math.random() < 0.5) (res.stream ?? res.socket).destroy();
   };
 
   const tratar = async (req, res) => {

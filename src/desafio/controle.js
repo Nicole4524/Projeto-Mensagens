@@ -6,9 +6,9 @@ export function criarControle({ origem, conferirCertificado }) {
   const cliente = new Client(origem, { keepAliveTimeout: 60000, connect: { rejectUnauthorized: conferirCertificado } });
   let token;
 
-  const pedir = async (method, path, corpo) => {
+  const pedir = async (method, path, corpo, limite = 30000) => {
     const { statusCode, headers, body } = await cliente.request({
-      method, path, headersTimeout: 30000, bodyTimeout: 30000,
+      method, path, signal: AbortSignal.timeout(limite),
       headers: { ...(token && { authorization: `Bearer ${token}` }), ...(corpo && { 'content-type': 'application/json' }) },
       body: corpo && JSON.stringify(corpo),
     });
@@ -18,16 +18,16 @@ export function criarControle({ origem, conferirCertificado }) {
   // Consultas podem ser repetidas à vontade; criar o desafio, nunca.
   const consultar = async (path) => {
     let motivo;
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < 10; i++) {
       try {
-        const r = await pedir('GET', path);
+        const r = await pedir('GET', path, undefined, 3000);
         if (r.status === 200) return JSON.parse(r.texto);
         motivo = `HTTP ${r.status}`;
         if (r.status !== 429 && r.status < 500) break;
-        await dormir(Math.max(r.espera * 1000, 200 * 2 ** i));
+        await dormir(Math.max(r.espera * 1000, 50 * 2 ** i));
       } catch (e) {
         motivo = e.code ?? e.name;
-        await dormir(200 * 2 ** i);
+        await dormir(50 * 2 ** i);
       }
     }
     throw new Error(`GET ${path} falhou: ${motivo}`);

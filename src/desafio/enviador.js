@@ -1,68 +1,85 @@
-// Thread de envio: mantém as conexões e envia a parte dela das mensagens, cada uma UMA vez por rodada.
-// Não reenvia nada por conta própria: quem decide é o processo principal, olhando as pendentes.
+// Thread de envio: mantém as conexões e envia o que está na fila, cada item UMA vez.
+// Não reenvia nada por conta própria: avisa as falhas, e o processo principal decide olhando as pendentes.
 import { parentPort, workerData } from 'node:worker_threads';
 import { criarTransporte } from './transporte.js';
 import { criarRitmo } from './ritmo.js';
+import { criarEspera } from './espera.js';
+import { C } from './contadores.js';
 
 const { config, contadores: buffer } = workerData;
-// 0 confirmadas | 1 sem resposta | 2 429 | 3 5xx | 4 outros 4xx | 5 parar
 const contadores = new Int32Array(buffer);
 const transporte = criarTransporte(config);
 const ritmo = criarRitmo(transporte.vias);
+const espera = criarEspera(config.timeout);
 const livres = Array.from({ length: transporte.vias }, (_, i) => i);
-const inicio = new Float64Array(transporte.vias);
-const cancelar = new Array(transporte.vias).fill(null);
-let corpos = [];
+const vias = livres.map(() => ({ cancelar: null, inicio: 0, expirou: false }));
+const fila = []; // [id, corpo]
+const latencias = [];
 let proximo = 0;
-let emVoo = 0;
-let ativo = false;
+let falhas = []; // [id, tipo, enviada em]
 let cpu;
 
-const parado = () => Atomics.load(contadores, 5) === 1;
+const somar = (i) => Atomics.add(contadores, i, 1);
+const parado = () => Atomics.load(contadores, C.parar) === 1;
 
-function anotar(status, retryAfter) {
-  if (status >= 200 && status < 300) return Atomics.add(contadores, 0, 1);
-  if (status === 0) return Atomics.add(contadores, 1, 1);
-  if (status === 429 || status >= 500) {
-    Atomics.add(contadores, status === 429 ? 2 : 3, 1);
-    return ritmo.problema(status, retryAfter, performance.now());
+function falhou(id, tipo, inicio) {
+  if (falhas.length === 0) {
+    setTimeout(() => { parentPort.postMessage({ t: 'falhas', itens: falhas }); falhas = []; }, 10);
   }
-  Atomics.add(contadores, 4, 1);
+  falhas.push([id, tipo, performance.timeOrigin + inicio]);
+}
+
+function anotar(id, via, status, retryAfter) {
+  const agora = performance.now();
+  if (status >= 200 && status < 300) {
+    const ms = agora - via.inicio;
+    latencias.push(ms);
+    espera.medir(ms);
+    ritmo.anotar('ok');
+    return somar(C.confirmadas);
+  }
+  // "firme" = a API respondeu que falhou. "muda" = não se sabe se ela recebeu.
+  falhou(id, status ? 'firme' : 'muda', via.inicio);
+  if (status === 0) {
+    ritmo.anotar('muda');
+    return somar(via.expirou ? C.sem_resposta : C.conexao_caiu);
+  }
+  if (status === 429) { ritmo.limitado(retryAfter, agora); return somar(C.http_429); }
+  if (status >= 500) { ritmo.anotar('5xx'); return somar(C.http_5xx); }
   // Token recusado ou bloqueio: insistir só pioraria.
-  if (status === 401 || status === 403) Atomics.store(contadores, 5, 1);
+  if (status === 401 || status === 403) Atomics.store(contadores, C.parar, 1);
+  somar(C.outros_4xx);
 }
 
 function enviar() {
-  if (!ativo) return;
-  if (!parado() && !ritmo.pausado(performance.now())) {
-    while (proximo < corpos.length && emVoo < ritmo.limite && livres.length) {
-      const via = livres.pop();
-      emVoo++;
-      inicio[via] = performance.now();
-      cancelar[via] = transporte.iniciar(via, corpos[proximo++], (status, retryAfter) => {
-        cancelar[via] = null;
-        livres.push(via);
-        emVoo--;
-        anotar(status, retryAfter);
-        enviar();
-      });
-    }
-  }
-  if (emVoo === 0 && (proximo >= corpos.length || parado())) {
-    ativo = false;
-    clearInterval(vigia);
-    parentPort.postMessage({ t: 'fim', uso: performance.eventLoopUtilization(cpu).utilization });
+  if (parado() || ritmo.pausado(performance.now())) return;
+  while (proximo < fila.length && livres.length && transporte.vias - livres.length < ritmo.limite) {
+    const n = livres.pop();
+    const via = vias[n];
+    const [id, corpo] = fila[proximo++];
+    somar(C.iniciadas);
+    via.inicio = performance.now();
+    via.expirou = false;
+    via.cancelar = transporte.iniciar(n, corpo, (status, retryAfter) => {
+      via.cancelar = null;
+      livres.push(n);
+      anotar(id, via, status, retryAfter);
+      enviar();
+    });
   }
 }
 
-let vigia;
 const vigiar = () => {
   const agora = performance.now();
-  for (let i = 0; i < cancelar.length; i++) if (cancelar[i] && agora - inicio[i] > config.timeout) cancelar[i]();
-  ritmo.recuperar(agora);
+  const limite = espera.ms;
+  for (const via of vias) {
+    if (via.cancelar && !via.expirou && agora - via.inicio > limite) { via.expirou = true; via.cancelar(); }
+  }
+  espera.ajustar(ritmo.avaliar(agora));
   enviar();
 };
 
+let vigia;
 parentPort.on('message', async (m) => {
   if (m.t === 'aquecer') {
     let ok = true;
@@ -74,13 +91,16 @@ parentPort.on('message', async (m) => {
     parentPort.postMessage({ t: 'quente', ok });
   } else if (m.t === 'autorizar') transporte.autorizar(m.token);
   else if (m.t === 'enviar') {
-    corpos = m.corpos;
-    proximo = 0;
-    ativo = true;
-    cpu = performance.eventLoopUtilization();
-    vigia = setInterval(vigiar, 50);
+    for (const item of m.itens) fila.push(item);
+    cpu ??= performance.eventLoopUtilization();
+    vigia ??= setInterval(vigiar, 20);
     enviar();
+  } else if (m.t === 'resumir') {
+    clearInterval(vigia);
+    parentPort.postMessage({ t: 'resumo', uso: performance.eventLoopUtilization(cpu).utilization, latencias, espera: espera.ms });
   } else if (m.t === 'fechar') {
+    clearInterval(vigia);
+    Atomics.store(contadores, C.parar, 1);
     await transporte.fechar();
     parentPort.close();
   }

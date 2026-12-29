@@ -30,14 +30,14 @@ for (let v = 0; v < vezes; v++) {
 
 console.table(configs.map((c, i) => {
   const rs = resultados[i];
-  const t = rs.map((r) => r.status?.tempo_ms ?? Infinity).sort((a, b) => a - b);
+  const t = rs.map((r) => r.tempo_api_ms ?? Infinity).sort((a, b) => a - b);
   const soma = (f) => rs.reduce((s, r) => s + (f(r) ?? 0), 0);
   const mediana = t[Math.floor(t.length / 2)];
   return {
     config: c, mediana_ms: mediana, pior_ms: t.at(-1), melhor_ms: t[0], msg_s: Math.round(10_000_000 / mediana),
     completas: `${rs.filter((r) => r.completo).length}/${vezes}`,
     dup: soma((r) => r.status?.duplicadas), inval: soma((r) => r.status?.invalidas),
-    falhas: soma((r) => r.sem_resposta + r.http_429 + r.http_5xx + r.outros_4xx), reenvios: soma((r) => r.enviadas - r.total),
+    falhas: soma((r) => r.sem_resposta + r.conexao_caiu + r.http_429 + r.http_5xx + r.outros_4xx), reenvios: soma((r) => r.enviadas - r.total),
     cpu_envio: `${Math.max(...rs.flatMap((r) => r.uso_cpu_envio ?? [0]))}%`,
   };
 }));
